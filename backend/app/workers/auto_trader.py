@@ -15,14 +15,126 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import math
+from datetime import datetime, timezone
 
 from app.api.routes.settings import try_load_settings
-from app.models.schemas import AppSettings
-from app.services import execution, signal_log
-from app.models.schemas import G
+from app.services import execution, signal_log, signal_queue
 from app.services.execution import expire_stale_pending_signals, now_iso
 
 log = logging.getLogger(__name__)
+
+QUEUE_PAGE_SIZE = 200
+QUEUE_SCAN_MAX = 1000
+
+
+def _queue_ttl(settings) -> float:
+    try:
+        ttl = float(settings.signal_ttl_min)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("signal_ttl_min must be a finite number > 0") from exc
+    if not math.isfinite(ttl) or ttl <= 0:
+        raise ValueError("signal_ttl_min must be a finite number > 0")
+    return ttl
+
+
+def _load_pending_signal_queue(db, settings) -> tuple[list[dict], bool]:
+    """Read pending signals oldest-first with a bounded strict scan."""
+    rows: list[dict] = []
+    offset = 0
+    while len(rows) < QUEUE_SCAN_MAX:
+        page_size = min(QUEUE_PAGE_SIZE, QUEUE_SCAN_MAX - len(rows))
+        page = db.select_ex(
+            "signals", filters={"approval": "pending"},
+            order="created_at", desc=False, limit=page_size, offset=offset,
+        )
+        if not page:
+            break
+        rows.extend(page)
+        if len(page) < page_size:
+            break
+        offset += len(page)
+    return rows, len(rows) >= QUEUE_SCAN_MAX
+
+
+def _queue_capacity(settings, open_count: int) -> int:
+    try:
+        max_open = int(settings.max_open_positions)
+        batch_limit = int(settings.auto_trader_batch_limit)
+    except (TypeError, ValueError):
+        return 0
+    return max(0, min(max_open - int(open_count), batch_limit))
+
+
+def _expire_queue_row(db, signal: dict, reason: str) -> bool:
+    changed = db.update("signals", signal.get("id"), {"approval": "expired"})
+    if not changed:
+        changed = db.update("signals", signal.get("id"), {"approval": "rejected"})
+    signal_log.log_event(
+        db=db, event="expired", signal_id=str(signal.get("id") or ""),
+        asset=str(signal.get("asset") or ""),
+        direction=str(signal.get("direction") or ""),
+        confidence=signal.get("confidence"), entry=signal.get("entry"),
+        source="auto", reason=reason,
+    )
+    return bool(changed)
+
+
+def _global_queue_block(db, settings, shared) -> tuple[str, str] | None:
+    """Cycle-wide gates that must stop every candidate before execution."""
+    closed = execution.market_closed_block()
+    if closed:
+        return "market_closed", closed
+    pause = execution.get_pause(db)
+    if pause.paused:
+        return "trading_paused", f"Trading paused: {pause.reason or 'manual pause'}"
+    kill = execution.evaluate_kill(db, settings)
+    if kill.engaged:
+        return "kill_switch", kill.message
+    if shared is not None:
+        if shared.today_count >= int(settings.max_trades_daily):
+            return ("daily_limit",
+                    f"Daily limit reached ({shared.today_count}/{settings.max_trades_daily})")
+        if shared.week_count >= int(settings.max_trades_weekly):
+            return ("weekly_limit",
+                    f"Weekly limit reached ({shared.week_count}/{settings.max_trades_weekly})")
+    return None
+
+
+def _clean_pending_queue(
+    db, signals: list[dict], settings, *, now: datetime, ttl_min: float,
+) -> tuple[list[dict], int]:
+    """Remove poison/low-value rows from this cycle with an audit trail."""
+    allowed_assets = {str(asset).upper() for asset in settings.effective_assets()}
+    eligible: list[dict] = []
+    cleaned = 0
+    for signal in signals:
+        if str(signal.get("approval") or "pending") != "pending":
+            continue
+        asset = str(signal.get("asset") or "").upper()
+        if asset not in allowed_assets:
+            reason = (f"queue_asset_not_allowed: {asset or '(missing)'} "
+                      f"not in live allowed_assets")
+            if _expire_queue_row(db, signal, reason):
+                cleaned += 1
+            continue
+        breakdown = signal_queue.score_breakdown(signal, now, ttl_min)
+        if breakdown is None:
+            if _expire_queue_row(
+                    db, signal, "queue_invalid_timestamp: created_at missing/invalid"):
+                cleaned += 1
+            continue
+        if breakdown["effective_score"] < signal_queue.MIN_EFFECTIVE_SCORE:
+            reason = (
+                "queue_score_below_floor: "
+                f"effective_score={breakdown['effective_score']:.4f} < "
+                f"minimum={signal_queue.MIN_EFFECTIVE_SCORE:g}"
+            )
+            if _expire_queue_row(db, signal, reason):
+                cleaned += 1
+            continue
+        eligible.append(signal)
+    return eligible, cleaned
 
 
 async def trade_once(db, broker, notifier) -> dict:
@@ -38,16 +150,24 @@ async def trade_once(db, broker, notifier) -> dict:
         expired = expire_stale_pending_signals(db)
         return {"mode": "unknown", "picked": 0, "fired": 0,
                 "expired": expired, "aborted": "settings_unreadable"}
+    try:
+        ttl_min = _queue_ttl(s)
+    except ValueError as exc:
+        log.error("auto-trader: invalid signal_ttl_min — aborting cycle: %s", exc)
+        return {"mode": s.effective_entry_mode(), "picked": 0, "fired": 0,
+                "expired": 0, "aborted": "invalid_signal_ttl", "detail": str(exc)}
     if not s.entry_is_auto():
         # Still expire stale pending signals so the signals page never shows
         # dead entries — expiry is not an auto-mode-only concern.
-        expired = expire_stale_pending_signals(db)
+        expired = expire_stale_pending_signals(db, ttl_min=ttl_min)
         return {"mode": s.effective_entry_mode(), "picked": 0, "fired": 0,
                 "expired": expired}
 
-    expired = expire_stale_pending_signals(db)
+    expired = expire_stale_pending_signals(db, ttl_min=ttl_min)
+    # Fail-soft preview is used only to explain an open-book read failure. The
+    # authoritative queue read below is strict and fail-closed.
     pending = db.select("signals", filters={"approval": "pending"},
-                        limit=int(G(s, "auto_trader_batch_limit")))
+                        limit=QUEUE_PAGE_SIZE)
     # Defense-in-depth for the duplicate-position loop (2026-09-04): never
     # stack a second position on an asset that already has one open. The
     # scanner now dedups too, but this gate is the last line before an order
@@ -61,11 +181,10 @@ async def trade_once(db, broker, notifier) -> dict:
     # (2) the broker's own book (DB-independent, rehydrated at startup) is
     # merged in as a second source of truth.
     try:
+        open_rows = db.select_ex("paper_trades", filters={"status": "open"},
+                                 limit=200)
         open_assets = {
-            str(r.get("asset") or "").upper()
-            for r in db.select_ex("paper_trades", filters={"status": "open"},
-                                  limit=200)
-        }
+            str(r.get("asset") or "").upper() for r in open_rows}
     except Exception as exc:
         short = f"{type(exc).__name__}: {exc}"[:200]
         log.error("auto-trader: cannot read open positions (%s) — aborting "
@@ -83,17 +202,92 @@ async def trade_once(db, broker, notifier) -> dict:
                 "blocked": 0, "skipped": 0, "expired": expired,
                 "aborted": "open_positions_unreadable", "detail": short}
     broker_assets: set[str] = set()
+    broker_positions: list = []
     try:
         if broker is not None and hasattr(broker, "all_positions"):
             positions = broker.all_positions()
             if inspect.iscoroutine(positions):
                 positions = await positions
+            broker_positions = list(positions or [])
             broker_assets = {
-                str(getattr(p, "asset", "") or "").upper() for p in positions}
+                str(getattr(p, "asset", "") or "").upper()
+                for p in broker_positions}
     except Exception as exc:
         log.warning("auto-trader: broker book read failed (%s) — the DB "
                     "layer still guards the gate", exc)
     open_assets |= broker_assets
+
+    try:
+        pending, scan_truncated = _load_pending_signal_queue(db, s)
+    except Exception as exc:
+        short = f"{type(exc).__name__}: {exc}"[:200]
+        log.error("auto-trader: cannot read pending signal queue (%s) — "
+                  "aborting cycle", exc)
+        return {"mode": "auto", "picked": 0, "fired": 0,
+                "blocked": 0, "skipped": 0, "expired": expired,
+                "aborted": "pending_signals_unreadable", "detail": short}
+    picked = len(pending)
+    cycle_now = datetime.now(timezone.utc)
+    pending, cleaned = _clean_pending_queue(
+        db, pending, s, now=cycle_now, ttl_min=ttl_min,
+    )
+    expired += cleaned
+    skipped = 0
+    eligible_pending: list[dict] = []
+    for sig in pending:
+        asset = str(sig.get("asset") or "").upper()
+        if asset in open_assets:
+            skipped += 1
+            signal_log.log_event(
+                db=db, event="order_blocked", signal_id=str(sig.get("id") or ""),
+                asset=asset, direction=str(sig.get("direction") or ""),
+                confidence=sig.get("confidence"), entry=sig.get("entry"),
+                source="auto",
+                reason=f"{asset} มีไม้เปิดอยู่แล้ว — รอปิดไม้เดิมก่อน")
+        else:
+            eligible_pending.append(sig)
+
+    open_count = max(len(open_rows), len(broker_positions))
+    capacity = _queue_capacity(s, open_count)
+
+    try:
+        ranked = signal_queue.rank_pending_signals(
+            eligible_pending, now=cycle_now,
+            ttl_min=ttl_min, open_assets=open_assets,
+        )
+    except (TypeError, ValueError) as exc:
+        log.error("auto-trader: invalid signal_ttl_min — aborting cycle: %s", exc)
+        return {"mode": "auto", "picked": picked, "fired": 0,
+                "blocked": 0, "skipped": skipped, "expired": expired,
+                "aborted": "invalid_signal_ttl", "detail": str(exc)}
+    pending = [row["signal"] for row in ranked]
+    if scan_truncated:
+        log.warning("auto-trader: pending queue scan reached %d-row cap",
+                    QUEUE_SCAN_MAX)
+    incumbent_row = next((row for row in ranked if row["is_incumbent"]), None)
+    top_scores = ";".join(
+        f"{row['signal'].get('id')}:raw_score={row['score']['raw_score']:.4f}"
+        f":effective_score={row['effective_score']:.4f}"
+        f":age_minutes={row['score']['age_minutes']:.4f}"
+        f":ttl_minutes={row['score']['ttl_minutes']:.4f}"
+        f":remaining_factor={row['score']['remaining_factor']:.4f}"
+        f":margin={row['margin']:.4f}"
+        for row in ranked[:10]
+    )
+    log.info(
+        "signal_queue_ranked candidates=%d capacity=%d scan_cap=%d "
+        "truncated=%s incumbent_id=%s policy_version=%d evaluated_at=%s top10=%s",
+        len(ranked), capacity, QUEUE_SCAN_MAX, scan_truncated,
+        incumbent_row["signal"].get("id") if incumbent_row else None,
+        signal_queue.POLICY_VERSION, cycle_now.isoformat().replace("+00:00", "Z"),
+        top_scores,
+    )
+    if capacity <= 0:
+        return {"mode": "auto", "picked": picked, "fired": 0,
+                "blocked": 0, "skipped": skipped, "expired": expired,
+                "queue_capacity": 0, "queue_candidates": len(ranked),
+                "queue_scan_truncated": scan_truncated,
+                "aborted": "no_capacity"}
     # ONE shared analytic read-set per cycle (Task 2 of the shared-gate
     # plan): the builder reads the journal/calendar ONCE; every signal's
     # gates judge off the same snapshot instead of re-reading per
@@ -102,6 +296,15 @@ async def trade_once(db, broker, notifier) -> dict:
     # hoisted). Mutated below after each fired order so intra-cycle
     # limits see earlier fires.
     shared = execution.build_shared_cycle_state(db, s)
+    global_block = _global_queue_block(db, s, shared)
+    if global_block is not None:
+        code, reason = global_block
+        log.warning("auto-trader: queue aborted by global gate %s: %s", code, reason)
+        return {"mode": "auto", "picked": picked, "fired": 0,
+                "blocked": 0, "skipped": skipped, "expired": expired,
+                "queue_capacity": capacity, "queue_candidates": len(ranked),
+                "queue_scan_truncated": scan_truncated,
+                "aborted": code, "detail": reason}
     # ONE shared quote batch per cycle (prod 2026-10-21: per-signal
     # fetch_trusted_spot + fetch_pnl_rates + fetch_all_snapshots = 3
     # sequential network batches × N signals blew the 50 s watchdog, AND
@@ -156,8 +359,30 @@ async def trade_once(db, broker, notifier) -> dict:
         _pref_spots = _r[0] if isinstance(_r[0], dict) else {}
         _pref_rates = _r[1] if isinstance(_r[1], dict) else None
         _pref_snaps = _r[2] if isinstance(_r[2], dict) else {}
-    fired, blocked, skipped = 0, 0, 0
-    for sig in pending:
+    fired, blocked = 0, 0
+    remaining = list(ranked)
+    while remaining and fired < capacity:
+        candidate, selection_reason = signal_queue.select_next_signal(remaining)
+        if candidate is None:
+            break
+        score = candidate["score"]
+        log.info(
+            "signal_queue_selected reason=%s signal_id=%s asset=%s "
+            "raw_score=%.4f effective_score=%.4f incumbent_id=%s "
+            "incumbent_effective_score=%.4f age_minutes=%.4f "
+            "ttl_minutes=%.4f remaining_factor=%.4f margin=%.4f policy_version=%d",
+            selection_reason, candidate["signal"].get("id"),
+            candidate["asset"], score["raw_score"], candidate["effective_score"],
+            candidate["incumbent_id"], candidate["incumbent_effective_score"],
+            score["age_minutes"], score["ttl_minutes"],
+            score["remaining_factor"], candidate["margin"],
+            signal_queue.POLICY_VERSION,
+        )
+        # Every attempted candidate leaves this cycle's candidate set. If a
+        # gate rejects it, the next selection recomputes the incumbent and the
+        # 10-point margin from the survivors instead of walking score order.
+        remaining.remove(candidate)
+        sig = candidate["signal"]
         entry = float(sig.get("entry") or 0)
         if entry <= 0:
             signal_log.log_event(
@@ -186,8 +411,8 @@ async def trade_once(db, broker, notifier) -> dict:
             asset=sig["asset"], direction=str(sig["direction"]).upper(),
             entry=entry, stop_loss=sig.get("stop_loss"),
             take_profit=sig.get("take_profit"),
-            confidence=float(sig.get("confidence") or 0),
-            opportunity=float(sig.get("opportunity_score") or sig.get("confidence") or 0),
+            confidence=signal_queue.raw_quality({"confidence": sig.get("confidence")}),
+            opportunity=signal_queue.raw_quality(sig),
             signal_id=sig.get("id"), source="auto",
             signal_row=sig,
             rates=_pref_rates,
@@ -216,10 +441,13 @@ async def trade_once(db, broker, notifier) -> dict:
             # Separate call — tolerates a DB without the 010 approved_at column.
             db.update("signals", sig["id"], {"approved_at": now_iso()})
             fired += 1
+            open_assets.add(_sig_asset)
         else:
             blocked += 1
             log.info("AutoTrader blocked %s %s: %s",
                      sig["direction"], sig["asset"], report.rejects[:1])
 
-    return {"mode": "auto", "picked": len(pending), "fired": fired,
-            "blocked": blocked, "skipped": skipped, "expired": expired}
+    return {"mode": "auto", "picked": picked, "fired": fired,
+            "blocked": blocked, "skipped": skipped, "expired": expired,
+            "queue_capacity": capacity, "queue_candidates": len(ranked),
+            "queue_scan_truncated": scan_truncated}
