@@ -505,6 +505,64 @@ export interface SignalProposal {
   max_atr_pct?: number | null;
 }
 
+// ---------- Dynamic signal priority queue ----------
+export interface SignalScoreBreakdown {
+  policy_version: number;
+  signal_id: string;
+  raw_score: number;
+  raw_score_source: "opportunity_score" | "confidence" | "none";
+  created_at: string;
+  evaluated_at: string;
+  age_minutes: number;
+  ttl_minutes: number;
+  remaining_factor: number;
+  effective_score: number;
+  minimum_effective_score: number;
+}
+
+export interface SignalQueueRow extends SignalScoreBreakdown {
+  rank: number;
+  id: string;
+  asset: string;
+  direction: "BUY" | "SELL";
+  entry: number;
+  stop_loss: number;
+  take_profit: number;
+  confidence: number;
+  approval: string;
+  is_incumbent: boolean;
+  incumbent_id: string;
+  incumbent_effective_score: number;
+  margin: number;
+  selected: boolean;
+  selection_reason: "incumbent" | "preempted" | null;
+  basic_eligibility: string;
+  execution_gate_status: string;
+  execution_gate_reason: string;
+}
+
+export interface SignalQueueResponse {
+  ok: boolean;
+  policy_version: number;
+  evaluated_at: string;
+  ttl_minutes: number;
+  rows: SignalQueueRow[];
+  total: number;
+  limit: number;
+  scan_truncated: boolean;
+  excluded_count: number;
+  excluded_by_reason: Record<string, number>;
+}
+
+export interface SignalApprovalResult {
+  status: string;
+  executed?: boolean;
+  volume?: number;
+  checks?: string[];
+  rejects?: string[];
+  message?: string;
+}
+
 // ---------- Extended Trading System ----------
 export interface FrequencyDecision {
   allowed: boolean;

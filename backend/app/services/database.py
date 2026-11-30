@@ -231,6 +231,26 @@ class Database:
             log.error("update %s/%s failed: %s", table, row_id, exc)
             return False
 
+    def update_if(self, table: str, row_id: str, changes: dict[str, Any],
+                  expected: dict[str, Any]) -> bool:
+        """Atomically update a row only while every expected value still matches.
+
+        Returns True only when the database confirms an affected row. Queue
+        lifecycle transitions use this so a concurrent approve/reject cannot be
+        overwritten by cleanup or followed by an auto-trader execution.
+        """
+        if not self._client:
+            return False
+        try:
+            q = self._client.table(table).update(changes).eq("id", row_id)
+            for column, value in expected.items():
+                q = q.eq(column, value)
+            resp = q.select("id").execute()
+            return bool(resp.data)
+        except Exception as exc:
+            log.error("conditional update %s/%s failed: %s", table, row_id, exc)
+            return False
+
     def delete(self, table: str, filters: dict[str, Any]) -> bool:
         """Delete rows matching simple equality filters (probe cleanup)."""
         if not self._client:

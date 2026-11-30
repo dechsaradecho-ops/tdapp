@@ -21,6 +21,7 @@ GET /api/system/signal-logs. Never raises — logging must not break trading.
 from __future__ import annotations
 
 import logging
+import math
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
@@ -85,8 +86,14 @@ def log_event(*, event: str, signal_id: str = "", asset: str = "",
     for k, v in (("confidence", confidence), ("entry", entry),
                  ("stop_loss", stop_loss), ("take_profit", take_profit),
                  ("volume", volume), ("pnl", pnl), ("exit_price", exit_price)):
-        if v is not None:
-            row[k] = round(float(v), 5)
+        if v is None or isinstance(v, bool):
+            continue
+        try:
+            number = float(v)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if math.isfinite(number):
+            row[k] = round(number, 5)
     try:
         db.insert(TABLE, row)
     except Exception as exc:

@@ -141,6 +141,17 @@ class FakeDatabase:
                 return True
         return False
 
+    def update_if(self, table: str, row_id: str, changes: dict,
+                  expected: dict) -> bool:
+        for row in self.rows.get(table, []):
+            if row.get("id") != row_id:
+                continue
+            if any(row.get(column) != value for column, value in expected.items()):
+                return False
+            row.update(changes)
+            return True
+        return False
+
     def insert_raw(self, table: str, row: dict) -> tuple[dict | None, str | None]:
         """Same contract as Database.insert_raw (raw error, no swallow).
 

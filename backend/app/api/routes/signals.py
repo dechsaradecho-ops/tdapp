@@ -1,10 +1,12 @@
 """Signal generation + SEMI-AUTO approval endpoints."""
 from __future__ import annotations
 
+import math
 import time
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Query, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from app.engine.strategy_engine import StrategyEngine
@@ -15,7 +17,7 @@ from app.models.schemas import (FinalDecision, G, QuoteFeedStatus, S, SignalProp
                                 effective_sl_tp, effective_spread,
                                 risk_to_lot_for, risk_usd_of_distance)
 from app.core.gold_policy import effective_max_atr_pct
-from app.services import execution
+from app.services import execution, signal_queue
 from app.services import signal_log
 from app.services.execution import (
     expire_stale_pending_signals,
@@ -23,9 +25,145 @@ from app.services.execution import (
 )
 from app.services.notification_service import NotificationService
 
-from app.api.routes.settings import get_app_settings
+from app.api.routes.settings import get_app_settings, try_load_settings
 
 router = APIRouter()
+
+QUEUE_PAGE_SIZE = 200
+QUEUE_SCAN_MAX = 1000
+
+
+def _queue_error(code: str, message: str, status_code: int) -> JSONResponse:
+    return JSONResponse(
+        status_code=status_code,
+        content={"ok": False, "error": code, "detail": message},
+    )
+
+
+def _load_pending_queue(db) -> tuple[list[dict], bool]:
+    rows: list[dict] = []
+    offset = 0
+    while len(rows) < QUEUE_SCAN_MAX:
+        page_size = min(QUEUE_PAGE_SIZE, QUEUE_SCAN_MAX - len(rows))
+        page = db.select_ex(
+            "signals", filters={"approval": "pending"},
+            order="created_at", desc=False, limit=page_size, offset=offset,
+        )
+        page = list(page or [])
+        if not page:
+            break
+        rows.extend(page)
+        if len(page) < page_size:
+            break
+        offset += len(page)
+    return rows, len(rows) >= QUEUE_SCAN_MAX
+
+
+@router.get("/queue")
+async def ranked_signal_queue(
+    request: Request, limit: int = Query(default=100, ge=1, le=1000),
+):
+    """Read-only, lightly gated view of the pending signal priority queue."""
+    db = request.app.state.db
+    settings = try_load_settings(db)
+    if settings is None:
+        return _queue_error(
+            "settings_unreadable", "Cannot read live trading settings", 503)
+    try:
+        ttl_min = float(settings.signal_ttl_min)
+    except (TypeError, ValueError, OverflowError):
+        return _queue_error(
+            "invalid_signal_ttl", "signal_ttl_min must be a finite number > 0", 400)
+    if not math.isfinite(ttl_min) or ttl_min <= 0:
+        return _queue_error(
+            "invalid_signal_ttl", "signal_ttl_min must be a finite number > 0", 400)
+
+    try:
+        pending, scan_truncated = _load_pending_queue(db)
+    except Exception as exc:
+        return _queue_error(
+            "pending_read_failed", f"{type(exc).__name__}: {exc}"[:300], 503)
+    try:
+        open_rows = db.select_ex(
+            "paper_trades", filters={"status": "open"}, limit=200)
+    except Exception as exc:
+        return _queue_error(
+            "open_positions_read_failed", f"{type(exc).__name__}: {exc}"[:300], 503)
+
+    evaluated_at = datetime.now(timezone.utc)
+    allowed_assets = {str(asset).upper() for asset in settings.effective_assets()}
+    open_assets = {str(row.get("asset") or "").upper() for row in open_rows}
+    eligible: list[dict] = []
+    excluded_by_reason: dict[str, int] = {}
+
+    def exclude(reason: str) -> None:
+        excluded_by_reason[reason] = excluded_by_reason.get(reason, 0) + 1
+
+    for row in pending:
+        if str(row.get("approval") or "pending") != "pending":
+            exclude("non_pending")
+            continue
+        asset = str(row.get("asset") or "").upper()
+        if asset not in allowed_assets:
+            exclude("asset_not_allowed")
+            continue
+        if asset in open_assets:
+            exclude("duplicate_asset")
+            continue
+        breakdown = signal_queue.score_breakdown(row, evaluated_at, ttl_min)
+        if breakdown is None:
+            exclude("invalid_timestamp")
+            continue
+        if breakdown["effective_score"] < signal_queue.MIN_EFFECTIVE_SCORE:
+            exclude("below_score_floor")
+            continue
+        eligible.append(row)
+
+    ranked = signal_queue.rank_pending_signals(
+        eligible, now=evaluated_at, ttl_min=ttl_min, open_assets=open_assets)
+    selected, selection_reason = signal_queue.select_next_signal(ranked)
+    rows: list[dict] = []
+    for rank, candidate in enumerate(ranked[:limit], start=1):
+        signal = candidate["signal"]
+        result = {
+            "rank": rank,
+            "id": signal.get("id"),
+            "signal_id": signal.get("id"),
+            "asset": candidate["asset"],
+            "direction": str(signal.get("direction") or "").upper(),
+            "entry": signal.get("entry"),
+            "stop_loss": signal.get("stop_loss"),
+            "take_profit": signal.get("take_profit"),
+            "confidence": signal_queue.raw_quality(
+                {"confidence": signal.get("confidence")}),
+            "approval": signal.get("approval") or "pending",
+            "is_incumbent": candidate["is_incumbent"],
+            "incumbent_id": candidate["incumbent_id"],
+            "incumbent_effective_score": candidate["incumbent_effective_score"],
+            "margin": candidate["margin"],
+            "selected": candidate is selected,
+            "selection_reason": selection_reason if candidate is selected else None,
+            "basic_eligibility": "basic_eligible",
+            "execution_gate_status": "deferred_to_execution",
+            "execution_gate_reason": (
+                "Quote, spread, sizing, correlation, exposure and other deep "
+                "gates are evaluated immediately before execution"),
+        }
+        result.update(candidate["score"])
+        rows.append(result)
+
+    return {
+        "ok": True,
+        "policy_version": signal_queue.POLICY_VERSION,
+        "evaluated_at": evaluated_at.isoformat().replace("+00:00", "Z"),
+        "ttl_minutes": ttl_min,
+        "rows": rows,
+        "total": len(ranked),
+        "limit": limit,
+        "scan_truncated": scan_truncated,
+        "excluded_count": sum(excluded_by_reason.values()),
+        "excluded_by_reason": excluded_by_reason,
+    }
 
 
 class ApprovalRequest(BaseModel):
@@ -468,40 +606,48 @@ async def approve_signal(payload: ApprovalRequest, request: Request):
     is sized by risk_to_lot from settings — never the old hardcoded 0.01.
     """
     db = request.app.state.db
-    status = "approved" if payload.approve else "rejected"
-    db.update("signals", payload.signal_id, {"approval": status})
-
-    if not payload.approve:
-        # Lifecycle log: user said NO — pull the row so the log shows what
-        # setup was rejected (asset/price), not just an opaque id.
-        row = None
-        try:
-            rows = db.select("signals", filters={"id": payload.signal_id}, limit=1)
-            row = rows[0] if rows else None
-        except Exception:
-            row = None
-        signal_log.log_event(
-            db=db, event="rejected", signal_id=str(payload.signal_id),
-            asset=str((row or {}).get("asset") or ""),
-            direction=str((row or {}).get("direction") or ""),
-            confidence=(row or {}).get("confidence"),
-            entry=(row or {}).get("entry"), source="user",
-            reason="ผู้ใช้กดไม่อนุมัติสัญญาณ")
-        return {"status": status}
-
-    broker = request.app.state.broker
     signals = db.select("signals", filters={"id": payload.signal_id}, limit=1)
     if not signals:
-        return {"status": status, "executed": False,
+        return {"status": "not_found", "executed": False,
                 "message": "signal row not found"}
+    row = signals[0]
+    if str(row.get("approval") or "pending") != "pending":
+        return {"status": "conflict", "executed": False,
+                "current_status": row.get("approval")}
 
-    s = signals[0]
+    if not payload.approve:
+        changed = db.update_if(
+            "signals", payload.signal_id, {"approval": "rejected"},
+            {"approval": row.get("approval")})
+        if not changed:
+            return {"status": "conflict", "executed": False,
+                    "current_status": "changed"}
+        signal_log.log_event(
+            db=db, event="rejected", signal_id=str(payload.signal_id),
+            asset=str(row.get("asset") or ""),
+            direction=str(row.get("direction") or ""),
+            confidence=row.get("confidence"), entry=row.get("entry"),
+            source="user", reason="ผู้ใช้กดไม่อนุมัติสัญญาณ")
+        return {"status": "rejected"}
+
+    # Atomic pending→approved claim mirrors the auto-trader claim and prevents
+    # two decision paths from executing the same signal concurrently.
+    if not db.update_if(
+            "signals", payload.signal_id, {"approval": "approved"},
+            {"approval": row.get("approval")}):
+        return {"status": "conflict", "executed": False,
+                "current_status": "changed"}
+
+    broker = request.app.state.broker
+    s = row
     srow = execution.get_app_settings(db)
     # P1-2: entry_mode controls whether ANY order may be opened. "advisory"
     # means signals are informational only — even an explicit Approve must not
     # open a position. "confirm" still allows this human-driven path.
     if not srow.entry_accepts_manual_approve():
-        db.update("signals", payload.signal_id, {"approval": "rejected"})
+        db.update_if(
+            "signals", payload.signal_id, {"approval": "rejected"},
+            {"approval": "approved"})
         return {"status": "blocked", "executed": False,
                 "rejects": [
                     f"entry_mode={srow.effective_entry_mode()} — โหมดให้คำแนะนำ "
@@ -520,13 +666,14 @@ async def approve_signal(payload: ApprovalRequest, request: Request):
         signal_row=s,
     )
     if not report.allowed:
-        db.update("signals", payload.signal_id, {"approval": "rejected"})
+        db.update_if(
+            "signals", payload.signal_id, {"approval": "rejected"},
+            {"approval": "approved"})
         return {"status": "blocked", "executed": False,
                 "rejects": report.rejects, "checks": report.checks}
     # Approval stamp — shown on the signals page (010 migration). The stamp
     # is a separate update on purpose: until 010 is applied the second call
     # is a no-op instead of failing the whole approval write.
-    db.update("signals", payload.signal_id, {"approval": "approved"})
     db.update("signals", payload.signal_id, {"approved_at": now_iso()})
     return {"status": "executed", "executed": True,
             "volume": report.size_lots, "checks": report.checks}
