@@ -8,6 +8,7 @@ import Icon from "@/components/Icon";
 import LoadingGraphic from "@/components/LoadingGraphic";
 import SignalCard from "@/components/SignalCard";
 import SignalLogsPanel from "@/components/SignalLogsPanel";
+import SignalQueuePanel from "@/components/SignalQueuePanel";
 import { api } from "@/lib/api";
 import { AppSettings, SessionStatus, SignalProposal } from "@/lib/types";
 
@@ -41,13 +42,14 @@ export default function SignalsPage() {
   const intervalSecRef = useRef(intervalSec);
   intervalSecRef.current = intervalSec;
   const currentRunRef = useRef<Promise<void> | null>(null);
-  // แท็บ: "signals" (ค่าเริ่มต้น) | "logs" (บันทึกสัญญาณ — เดิมหน้า /signal-logs)
-  // static export ไม่มี server — อ่าน ?tab=logs จาก window.location.search ใน effect
+  // แท็บ: "signals" (ค่าเริ่มต้น) | "queue" (ลำดับคะแนน) | "logs"
+  // static export ไม่มี server — อ่าน query จาก window.location.search ใน effect
   // (useSearchParams ต้องมี Suspense boundary ทั้งหน้า)
-  const [tab, setTab] = useState<"signals" | "logs">("signals");
+  const [tab, setTab] = useState<"signals" | "queue" | "logs">("signals");
 
   useEffect(() => {
-    if (new URLSearchParams(window.location.search).get("tab") === "logs") setTab("logs");
+    const requested = new URLSearchParams(window.location.search).get("tab");
+    if (requested === "queue" || requested === "logs") setTab(requested);
   }, []);
 
   const refresh = useCallback(async () => {
@@ -152,22 +154,32 @@ export default function SignalsPage() {
 
   return (
     <div className="space-y-4">
-      {/* ---------- แท็บ: สัญญาณ | บันทึกสัญญาณ ---------- */}
+      {/* ---------- แท็บ: สัญญาณ | คิว | บันทึกสัญญาณ ---------- */}
       <div className="flex gap-2">
         <button
           onClick={() => setTab("signals")}
+          aria-pressed={tab === "signals"}
           className={`px-4 py-2 min-h-[40px] rounded-xl text-sm border font-semibold ${tab === "signals" ? "border-accent text-accent bg-accent/10" : "border-white/15 bg-white/[0.04] text-slate-400 active:bg-white/10"}`}
         >
           <span className="inline-flex items-center gap-1.5"><Icon n="bolt" size={15} /> สัญญาณ</span>
         </button>
         <button
+          onClick={() => setTab("queue")}
+          aria-pressed={tab === "queue"}
+          className={`px-4 py-2 min-h-[40px] rounded-xl text-sm border font-semibold ${tab === "queue" ? "border-accent text-accent bg-accent/10" : "border-white/15 bg-white/[0.04] text-slate-400 active:bg-white/10"}`}
+        >
+          <span className="inline-flex items-center gap-1.5"><Icon n="arrowsH" size={15} /> คิวสัญญาณ</span>
+        </button>
+        <button
           onClick={() => setTab("logs")}
+          aria-pressed={tab === "logs"}
           className={`px-4 py-2 min-h-[40px] rounded-xl text-sm border font-semibold ${tab === "logs" ? "border-accent text-accent bg-accent/10" : "border-white/15 bg-white/[0.04] text-slate-400 active:bg-white/10"}`}
         >
           <span className="inline-flex items-center gap-1.5"><Icon n="archive" size={15} /> บันทึกสัญญาณ</span>
         </button>
       </div>
 
+      {tab === "queue" && <SignalQueuePanel intervalSec={intervalSec} />}
       {tab === "logs" && <SignalLogsPanel />}
 
       {tab === "signals" && (

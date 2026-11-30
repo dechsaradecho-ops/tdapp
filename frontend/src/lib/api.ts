@@ -60,6 +60,8 @@ import {
   SettingsChangesResponse,
   SettingsSaveResult,
   SignalLogsResponse,
+  SignalApprovalResult,
+  SignalQueueResponse,
   SignalReport,
   SimDataStatusResponse,
   SimDataUpdateResponse,
@@ -166,6 +168,17 @@ export const api = {
 
   // GET /api/signals/latest
   latestSignals: () => get<SignalProposal[]>("/api/signals/latest"),
+
+  // GET /api/signals/queue — server-calculated decay/priority breakdown.
+  signalQueue: (limit = 100) =>
+    get<SignalQueueResponse>(`/api/signals/queue?limit=${limit}`),
+
+  // POST /api/signals/approve — shared audited approve/reject path.
+  decideSignal: (signalId: string, approve: boolean) =>
+    post<SignalApprovalResult>("/api/signals/approve", {
+      signal_id: signalId,
+      approve,
+    }),
 
   // GET /api/system/db-check — live insert/select/delete probe
   dbCheck: () => get<DbCheckResult>("/api/system/db-check"),
