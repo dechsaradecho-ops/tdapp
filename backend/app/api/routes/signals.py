@@ -606,40 +606,48 @@ async def approve_signal(payload: ApprovalRequest, request: Request):
     is sized by risk_to_lot from settings — never the old hardcoded 0.01.
     """
     db = request.app.state.db
-    status = "approved" if payload.approve else "rejected"
-    db.update("signals", payload.signal_id, {"approval": status})
-
-    if not payload.approve:
-        # Lifecycle log: user said NO — pull the row so the log shows what
-        # setup was rejected (asset/price), not just an opaque id.
-        row = None
-        try:
-            rows = db.select("signals", filters={"id": payload.signal_id}, limit=1)
-            row = rows[0] if rows else None
-        except Exception:
-            row = None
-        signal_log.log_event(
-            db=db, event="rejected", signal_id=str(payload.signal_id),
-            asset=str((row or {}).get("asset") or ""),
-            direction=str((row or {}).get("direction") or ""),
-            confidence=(row or {}).get("confidence"),
-            entry=(row or {}).get("entry"), source="user",
-            reason="ผู้ใช้กดไม่อนุมัติสัญญาณ")
-        return {"status": status}
-
-    broker = request.app.state.broker
     signals = db.select("signals", filters={"id": payload.signal_id}, limit=1)
     if not signals:
-        return {"status": status, "executed": False,
+        return {"status": "not_found", "executed": False,
                 "message": "signal row not found"}
+    row = signals[0]
+    if str(row.get("approval") or "pending") != "pending":
+        return {"status": "conflict", "executed": False,
+                "current_status": row.get("approval")}
 
-    s = signals[0]
+    if not payload.approve:
+        changed = db.update_if(
+            "signals", payload.signal_id, {"approval": "rejected"},
+            {"approval": row.get("approval")})
+        if not changed:
+            return {"status": "conflict", "executed": False,
+                    "current_status": "changed"}
+        signal_log.log_event(
+            db=db, event="rejected", signal_id=str(payload.signal_id),
+            asset=str(row.get("asset") or ""),
+            direction=str(row.get("direction") or ""),
+            confidence=row.get("confidence"), entry=row.get("entry"),
+            source="user", reason="ผู้ใช้กดไม่อนุมัติสัญญาณ")
+        return {"status": "rejected"}
+
+    # Atomic pending→approved claim mirrors the auto-trader claim and prevents
+    # two decision paths from executing the same signal concurrently.
+    if not db.update_if(
+            "signals", payload.signal_id, {"approval": "approved"},
+            {"approval": row.get("approval")}):
+        return {"status": "conflict", "executed": False,
+                "current_status": "changed"}
+
+    broker = request.app.state.broker
+    s = row
     srow = execution.get_app_settings(db)
     # P1-2: entry_mode controls whether ANY order may be opened. "advisory"
     # means signals are informational only — even an explicit Approve must not
     # open a position. "confirm" still allows this human-driven path.
     if not srow.entry_accepts_manual_approve():
-        db.update("signals", payload.signal_id, {"approval": "rejected"})
+        db.update_if(
+            "signals", payload.signal_id, {"approval": "rejected"},
+            {"approval": "approved"})
         return {"status": "blocked", "executed": False,
                 "rejects": [
                     f"entry_mode={srow.effective_entry_mode()} — โหมดให้คำแนะนำ "
@@ -658,13 +666,14 @@ async def approve_signal(payload: ApprovalRequest, request: Request):
         signal_row=s,
     )
     if not report.allowed:
-        db.update("signals", payload.signal_id, {"approval": "rejected"})
+        db.update_if(
+            "signals", payload.signal_id, {"approval": "rejected"},
+            {"approval": "approved"})
         return {"status": "blocked", "executed": False,
                 "rejects": report.rejects, "checks": report.checks}
     # Approval stamp — shown on the signals page (010 migration). The stamp
     # is a separate update on purpose: until 010 is applied the second call
     # is a no-op instead of failing the whole approval write.
-    db.update("signals", payload.signal_id, {"approval": "approved"})
     db.update("signals", payload.signal_id, {"approved_at": now_iso()})
     return {"status": "executed", "executed": True,
             "volume": report.size_lots, "checks": report.checks}

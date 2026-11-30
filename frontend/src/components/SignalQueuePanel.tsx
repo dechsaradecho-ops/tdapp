@@ -66,7 +66,12 @@ export default function SignalQueuePanel({ intervalSec = 0 }: {
 
   useEffect(() => {
     load();
-    return () => { generation.current += 1; };
+    return () => {
+      generation.current += 1;
+      // StrictMode runs setup→cleanup→setup in development. Let the second
+      // setup start a fresh request instead of joining a discarded first one.
+      inFlight.current = false;
+    };
   }, [load]);
 
   useEffect(() => {

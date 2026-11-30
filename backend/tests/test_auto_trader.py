@@ -1428,6 +1428,34 @@ class TestAutoTrader:
         assert out["aborted"] == "trading_paused"
         assert calls == 0
         assert broker.orders == []
+        events = [row for (_table, row) in db.inserted
+                  if row.get("event") == "order_blocked"]
+        assert len(events) == 1
+        assert "Trading paused" in events[0]["reason"]
+
+    @pytest.mark.asyncio
+    async def test_global_block_audit_is_bounded_by_batch_limit(
+            self, broker, notifier, monkeypatch):
+        monkeypatch.setattr(
+            execution, "get_pause",
+            lambda *args, **kwargs: SimpleNamespace(paused=True, reason="test pause"))
+        now = datetime.now(timezone.utc).isoformat()
+        signals = [{
+            "id": f"s{i}", "asset": "EURUSD", "direction": "buy",
+            "confidence": 90, "opportunity_score": 90, "entry": 1.1,
+            "stop_loss": 1.09, "take_profit": 1.12,
+            "approval": "pending", "created_at": now,
+        } for i in range(20)]
+        db = FakeDatabase(rows={
+            "trading_settings": [{"id": 1, "capital": 1000, "order_mode": "auto",
+                                  "auto_trader_batch_limit": 2}],
+            "signals": signals,
+        })
+        out = await auto_trader.trade_once(db, broker, notifier)
+        assert out["aborted"] == "trading_paused"
+        events = [row for (_table, row) in db.inserted
+                  if row.get("event") == "order_blocked"]
+        assert len(events) == 2
 
     @pytest.mark.asyncio
     async def test_queue_kill_switch_aborts_before_execution(
@@ -1527,6 +1555,10 @@ class TestAutoTrader:
                   if r.message.startswith("signal_queue_ranked")]
         assert len(ranked) == 1
         assert "candidates=1" in ranked[0]
+        events = [row for (_table, row) in db.inserted
+                  if row.get("event") == "order_blocked"]
+        assert len(events) == 1
+        assert "no_capacity" in events[0]["reason"]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("ttl", [0, -5])
@@ -1763,6 +1795,192 @@ class TestAutoTrader:
         db.rows["trading_settings"][0]["signal_ttl_min"] = 30
         await auto_trader.trade_once(db, broker, notifier)
         assert attempted[0] == "new"
+
+    @pytest.mark.asyncio
+    async def test_malformed_entry_skips_candidate_and_fires_valid(
+            self, broker, notifier, monkeypatch):
+        async def allowed_signal(*args, **kwargs):
+            return SimpleNamespace(allowed=True, size_lots=0.01, rejects=[])
+        monkeypatch.setattr(execution, "execute_signal", allowed_signal)
+        now = datetime.now(timezone.utc).isoformat()
+        db = FakeDatabase(rows={
+            "trading_settings": [{"id": 1, "capital": 1000, "order_mode": "auto",
+                                  "max_open_positions": 1, "signal_ttl_min": 30}],
+            "signals": [
+                {"id": "bad", "asset": "EURUSD", "direction": "buy",
+                 "confidence": 99, "opportunity_score": 99, "entry": "bad",
+                 "stop_loss": 1.09, "take_profit": 1.12,
+                 "approval": "pending", "created_at": now},
+                {"id": "valid", "asset": "GBPUSD", "direction": "buy",
+                 "confidence": 90, "opportunity_score": 90, "entry": 1.25,
+                 "stop_loss": 1.23, "take_profit": 1.28,
+                 "approval": "pending", "created_at": now},
+            ],
+        })
+        out = await auto_trader.trade_once(db, broker, notifier)
+        assert out["fired"] == 1
+        assert out["blocked"] == 1
+        assert next(s for s in db.rows["signals"] if s["id"] == "valid")["approval"] == "approved"
+        assert next(s for s in db.rows["signals"] if s["id"] == "bad")["approval"] == "pending"
+
+    @pytest.mark.asyncio
+    async def test_frequency_state_unavailable_aborts_even_without_shared_state(
+            self, broker, notifier, monkeypatch):
+        calls = 0
+
+        async def allowed_signal(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            return SimpleNamespace(allowed=True, size_lots=0.01, rejects=[])
+
+        monkeypatch.setattr(execution, "execute_signal", allowed_signal)
+        monkeypatch.setattr(execution, "build_shared_cycle_state", lambda *args: None)
+        now = datetime.now(timezone.utc).isoformat()
+        db = FakeDatabase(rows={
+            "trading_settings": [{"id": 1, "capital": 1000, "order_mode": "auto",
+                                  "max_trades_daily": 0}],
+            "signals": [{"id": "s1", "asset": "EURUSD", "direction": "buy",
+                         "confidence": 90, "opportunity_score": 90, "entry": 1.1,
+                         "stop_loss": 1.09, "take_profit": 1.12,
+                         "approval": "pending", "created_at": now}],
+        })
+        out = await auto_trader.trade_once(db, broker, notifier)
+        assert out["aborted"] == "daily_limit"
+        assert calls == 0
+
+    @pytest.mark.asyncio
+    async def test_strict_frequency_read_failure_aborts_with_audit(
+            self, broker, notifier, monkeypatch):
+        def broken_counts(_db):
+            raise RuntimeError("frequency read failed")
+
+        monkeypatch.setattr(auto_trader, "_load_strict_frequency_counts", broken_counts)
+        now = datetime.now(timezone.utc).isoformat()
+        db = FakeDatabase(rows={
+            "trading_settings": [{"id": 1, "capital": 1000, "order_mode": "auto"}],
+            "signals": [{"id": "s1", "asset": "EURUSD", "direction": "buy",
+                         "confidence": 90, "opportunity_score": 90, "entry": 1.1,
+                         "stop_loss": 1.09, "take_profit": 1.12,
+                         "approval": "pending", "created_at": now}],
+        })
+        out = await auto_trader.trade_once(db, broker, notifier)
+        assert out["aborted"] == "frequency_state_unreadable"
+        events = [row for (_table, row) in db.inserted
+                  if row.get("event") == "order_blocked"]
+        assert len(events) == 1
+        assert "frequency_state_unreadable" in events[0]["reason"]
+
+    @pytest.mark.asyncio
+    async def test_incumbent_failure_refreshes_selection_log_metadata(
+            self, broker, notifier, monkeypatch, caplog):
+        async def gate_signal(*args, **kwargs):
+            allowed = kwargs.get("signal_id") != "old"
+            return SimpleNamespace(allowed=allowed, size_lots=0.01,
+                                   rejects=[] if allowed else ["blocked"])
+        monkeypatch.setattr(execution, "execute_signal", gate_signal)
+        now = datetime.now(timezone.utc)
+        signals = [
+            {"id": "old", "asset": "EURUSD", "direction": "buy", "confidence": 70,
+             "opportunity_score": 70, "entry": 1.1, "stop_loss": 1.09,
+             "take_profit": 1.12, "approval": "pending",
+             "created_at": (now - timedelta(minutes=10)).isoformat()},
+            {"id": "new", "asset": "GBPUSD", "direction": "buy", "confidence": 60,
+             "opportunity_score": 60, "entry": 1.25, "stop_loss": 1.23,
+             "take_profit": 1.28, "approval": "pending",
+             "created_at": (now - timedelta(minutes=5)).isoformat()},
+        ]
+        db = FakeDatabase(rows={
+            "trading_settings": [{"id": 1, "capital": 1000, "order_mode": "auto",
+                                  "max_open_positions": 1, "signal_ttl_min": 30}],
+            "signals": signals,
+        })
+        with caplog.at_level("INFO", logger="app.workers.auto_trader"):
+            out = await auto_trader.trade_once(db, broker, notifier)
+        assert out["fired"] == 1
+        selected = [r.message for r in caplog.records
+                    if r.message.startswith("signal_queue_selected")]
+        assert len(selected) == 2
+        assert "reason=incumbent signal_id=new" in selected[1]
+        assert "incumbent_id=new" in selected[1]
+        assert "margin=0.0000" in selected[1]
+
+    @pytest.mark.asyncio
+    async def test_execution_requires_pending_claim(self, broker, notifier, monkeypatch):
+        observed: list[str] = []
+
+        async def allowed_signal(*args, **kwargs):
+            observed.append(db.rows["signals"][0]["approval"])
+            return SimpleNamespace(allowed=True, size_lots=0.01, rejects=[])
+
+        monkeypatch.setattr(execution, "execute_signal", allowed_signal)
+        now = datetime.now(timezone.utc).isoformat()
+        db = FakeDatabase(rows={
+            "trading_settings": [{"id": 1, "capital": 1000, "order_mode": "auto"}],
+            "signals": [{"id": "s1", "asset": "EURUSD", "direction": "buy",
+                         "confidence": 90, "opportunity_score": 90, "entry": 1.1,
+                         "stop_loss": 1.09, "take_profit": 1.12,
+                         "approval": "pending", "created_at": now}],
+        })
+        out = await auto_trader.trade_once(db, broker, notifier)
+        assert out["fired"] == 1
+        assert observed == ["approved"]
+
+    @pytest.mark.asyncio
+    async def test_concurrent_rejection_prevents_execution(self, broker, notifier, monkeypatch):
+        class ConcurrentRejectDB(FakeDatabase):
+            def update_if(self, table, row_id, changes, expected):
+                if table == "signals" and changes.get("approval") == "approved":
+                    self.rows["signals"][0]["approval"] = "rejected"
+                    return False
+                return super().update_if(table, row_id, changes, expected)
+
+        calls = 0
+
+        async def allowed_signal(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            return SimpleNamespace(allowed=True, size_lots=0.01, rejects=[])
+
+        monkeypatch.setattr(execution, "execute_signal", allowed_signal)
+        now = datetime.now(timezone.utc).isoformat()
+        db = ConcurrentRejectDB(rows={
+            "trading_settings": [{"id": 1, "capital": 1000, "order_mode": "auto"}],
+            "signals": [{"id": "s1", "asset": "EURUSD", "direction": "buy",
+                         "confidence": 90, "opportunity_score": 90, "entry": 1.1,
+                         "stop_loss": 1.09, "take_profit": 1.12,
+                         "approval": "pending", "created_at": now}],
+        })
+        out = await auto_trader.trade_once(db, broker, notifier)
+        assert out["fired"] == 0
+        assert calls == 0
+        assert db.rows["signals"][0]["approval"] == "rejected"
+
+    @pytest.mark.asyncio
+    async def test_cleanup_does_not_overwrite_concurrent_terminal_state(self, broker, notifier):
+        class RacingDB(FakeDatabase):
+            def update(self, table, row_id, changes):
+                if table == "signals" and changes.get("approval") in {"expired", "rejected"}:
+                    self.rows["signals"][0]["approval"] = "approved"
+                    return True
+                return super().update(table, row_id, changes)
+
+            def update_if(self, table, row_id, changes, expected):
+                self.rows["signals"][0]["approval"] = "approved"
+                return False
+
+        now = datetime.now(timezone.utc).isoformat()
+        db = RacingDB(rows={
+            "trading_settings": [{"id": 1, "capital": 1000, "order_mode": "auto"}],
+            "signals": [{"id": "low", "asset": "EURUSD", "direction": "buy",
+                         "confidence": 90, "opportunity_score": 1, "entry": 1.1,
+                         "stop_loss": 1.09, "take_profit": 1.12,
+                         "approval": "pending", "created_at": now}],
+        })
+        out = await auto_trader.trade_once(db, broker, notifier)
+        assert out["fired"] == 0
+        assert db.rows["signals"][0]["approval"] == "approved"
+        assert not [row for (_table, row) in db.inserted
+                    if row.get("event") == "expired"]
 
     @pytest.mark.asyncio
     async def test_blocked_signal_stays_pending(self, broker, notifier):

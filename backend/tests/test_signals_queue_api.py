@@ -18,6 +18,12 @@ async def call(path: str) -> httpx.Response:
         return await client.get(path)
 
 
+async def post(path: str, body: dict) -> httpx.Response:
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        return await client.post(path, json=body)
+
+
 @pytest.fixture(autouse=True)
 def reset_state():
     yield
@@ -219,6 +225,24 @@ async def test_queue_endpoint_rejects_invalid_limit(limit):
     })
     response = await call(f"/api/signals/queue?limit={limit}")
     assert response.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_reject_endpoint_conflicts_on_terminal_signal_without_audit():
+    db = FakeDatabase(rows={"signals": [signal("done", approval="rejected")]})
+    app.state.db = db
+
+    response = await post("/api/signals/approve", {
+        "signal_id": "done", "approve": False,
+    })
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "conflict"
+    assert body["current_status"] == "rejected"
+    assert db.rows["signals"][0]["approval"] == "rejected"
+    assert not [row for (_table, row) in db.inserted
+                if row.get("event") == "rejected"]
 
 
 @pytest.mark.asyncio

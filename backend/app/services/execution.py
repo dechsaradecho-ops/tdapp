@@ -128,8 +128,22 @@ def expire_stale_pending_signals(db, ttl_min: Optional[float] = None) -> int:
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
         if (now - dt).total_seconds() / 60 > ttl_min:
-            if not db.update("signals", sig["id"], {"approval": "expired"}):
-                db.update("signals", sig["id"], {"approval": "rejected"})
+            update_if = getattr(db, "update_if", None)
+            if callable(update_if):
+                changed = update_if(
+                    "signals", sig["id"], {"approval": "expired"},
+                    {"approval": "pending"})
+                if not changed:
+                    changed = update_if(
+                        "signals", sig["id"], {"approval": "rejected"},
+                        {"approval": "pending"})
+            else:
+                changed = db.update("signals", sig["id"], {"approval": "expired"})
+                if not changed:
+                    changed = db.update(
+                        "signals", sig["id"], {"approval": "rejected"})
+            if not changed:
+                continue
             expired += 1
             # Lifecycle log: pending past the TTL → never became an order.
             signal_log.log_event(

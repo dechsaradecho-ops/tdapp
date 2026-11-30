@@ -47,6 +47,19 @@ class TestLogEvent:
         assert row["confidence"] == 88.5
         assert row["asset"] == "XAUUSD"
 
+    def test_log_event_ignores_malformed_numeric_fields(self):
+        db = FakeDatabase()
+        signal_log.log_event(
+            db=db, event="order_blocked", signal_id="s1", confidence="bad",
+            entry=object(), stop_loss=float("nan"), take_profit=float("inf"),
+            volume=True, pnl="bad", exit_price=None,
+        )
+        row = db.inserted[0][1]
+        assert row["event"] == "order_blocked"
+        for field in ("confidence", "entry", "stop_loss", "take_profit",
+                      "volume", "pnl", "exit_price"):
+            assert field not in row
+
     def test_log_event_skips_when_db_none(self):
         signal_log.log_event(db=None, event="created")  # must not raise
 

@@ -16,7 +16,7 @@ import asyncio
 import inspect
 import logging
 import math
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from app.api.routes.settings import try_load_settings
 from app.services import execution, signal_log, signal_queue
@@ -67,9 +67,14 @@ def _queue_capacity(settings, open_count: int) -> int:
 
 
 def _expire_queue_row(db, signal: dict, reason: str) -> bool:
-    changed = db.update("signals", signal.get("id"), {"approval": "expired"})
+    expected = {"approval": "pending"}
+    changed = db.update_if(
+        "signals", signal.get("id"), {"approval": "expired"}, expected)
     if not changed:
-        changed = db.update("signals", signal.get("id"), {"approval": "rejected"})
+        changed = db.update_if(
+            "signals", signal.get("id"), {"approval": "rejected"}, expected)
+    if not changed:
+        return False
     signal_log.log_event(
         db=db, event="expired", signal_id=str(signal.get("id") or ""),
         asset=str(signal.get("asset") or ""),
@@ -77,7 +82,26 @@ def _expire_queue_row(db, signal: dict, reason: str) -> bool:
         confidence=signal.get("confidence"), entry=signal.get("entry"),
         source="auto", reason=reason,
     )
-    return bool(changed)
+    return True
+
+
+def _log_queue_block(db, candidates: list[dict], reason: str, limit: int) -> None:
+    for candidate in candidates[:max(1, limit)]:
+        signal = candidate["signal"]
+        signal_log.log_event(
+            db=db, event="order_blocked", signal_id=str(signal.get("id") or ""),
+            asset=str(signal.get("asset") or ""),
+            direction=str(signal.get("direction") or ""),
+            confidence=signal.get("confidence"), entry=signal.get("entry"),
+            source="auto", reason=reason,
+        )
+
+
+def _load_strict_frequency_counts(db) -> tuple[int, int]:
+    rows = db.select_ex("paper_trades", limit=500)
+    now = datetime.now(timezone.utc)
+    return execution._split_trade_counts(
+        rows, now.date().isoformat(), (now - timedelta(days=7)).isoformat()[:10])
 
 
 def _global_queue_block(db, settings, shared) -> tuple[str, str] | None:
@@ -249,6 +273,10 @@ async def trade_once(db, broker, notifier) -> dict:
 
     open_count = max(len(open_rows), len(broker_positions))
     capacity = _queue_capacity(s, open_count)
+    try:
+        audit_limit = max(1, int(s.auto_trader_batch_limit))
+    except (TypeError, ValueError):
+        audit_limit = 1
 
     try:
         ranked = signal_queue.rank_pending_signals(
@@ -283,23 +311,46 @@ async def trade_once(db, broker, notifier) -> dict:
         top_scores,
     )
     if capacity <= 0:
+        _log_queue_block(
+            db, ranked, "queue_no_capacity: no open slot remains", audit_limit)
         return {"mode": "auto", "picked": picked, "fired": 0,
                 "blocked": 0, "skipped": skipped, "expired": expired,
                 "queue_capacity": 0, "queue_candidates": len(ranked),
                 "queue_scan_truncated": scan_truncated,
                 "aborted": "no_capacity"}
-    # ONE shared analytic read-set per cycle (Task 2 of the shared-gate
-    # plan): the builder reads the journal/calendar ONCE; every signal's
-    # gates judge off the same snapshot instead of re-reading per
-    # signal. None (builder failure) keeps the legacy per-signal reads.
-    # Pause/kill/cooldown stay fresh per signal inside the gate (never
-    # hoisted). Mutated below after each fired order so intra-cycle
-    # limits see earlier fires.
+    # Frequency counts come from a strict read; a fail-soft shared-builder
+    # failure must never turn "unreadable" into zero trades. If the broader
+    # analytic snapshot is unavailable, keep the strict counts/open book and
+    # let the remaining per-signal checks use their legacy fallback.
+    # Pause/kill/cooldown stay fresh per signal inside the gate. Mutated below
+    # after each fired order so intra-cycle limits see earlier fires.
+    try:
+        today_count, week_count = _load_strict_frequency_counts(db)
+    except Exception as exc:
+        reason = f"{type(exc).__name__}: {exc}"[:300]
+        log.error("auto-trader: frequency state unreadable — aborting: %s", reason)
+        _log_queue_block(
+            db, ranked, f"queue_frequency_state_unreadable: {reason}", audit_limit)
+        return {"mode": "auto", "picked": picked, "fired": 0,
+                "blocked": 0, "skipped": skipped, "expired": expired,
+                "queue_capacity": capacity, "queue_candidates": len(ranked),
+                "queue_scan_truncated": scan_truncated,
+                "aborted": "frequency_state_unreadable", "detail": reason}
     shared = execution.build_shared_cycle_state(db, s)
+    if shared is None:
+        shared = execution.SharedCycleState(
+            today_count=today_count, week_count=week_count,
+            open_rows=list(open_rows))
+    else:
+        shared.today_count = today_count
+        shared.week_count = week_count
+        shared.open_rows = list(open_rows)
     global_block = _global_queue_block(db, s, shared)
     if global_block is not None:
         code, reason = global_block
         log.warning("auto-trader: queue aborted by global gate %s: %s", code, reason)
+        _log_queue_block(
+            db, ranked, f"queue_global_block {code}: {reason}", audit_limit)
         return {"mode": "auto", "picked": picked, "fired": 0,
                 "blocked": 0, "skipped": skipped, "expired": expired,
                 "queue_capacity": capacity, "queue_candidates": len(ranked),
@@ -362,6 +413,12 @@ async def trade_once(db, broker, notifier) -> dict:
     fired, blocked = 0, 0
     remaining = list(ranked)
     while remaining and fired < capacity:
+        # Re-annotate survivors after every attempt so incumbent/margin logs
+        # describe the actual fallback decision, not the initial ranking.
+        remaining = signal_queue.rank_pending_signals(
+            [row["signal"] for row in remaining], now=cycle_now,
+            ttl_min=ttl_min, open_assets=open_assets,
+        )
         candidate, selection_reason = signal_queue.select_next_signal(remaining)
         if candidate is None:
             break
@@ -378,19 +435,20 @@ async def trade_once(db, broker, notifier) -> dict:
             score["remaining_factor"], candidate["margin"],
             signal_queue.POLICY_VERSION,
         )
-        # Every attempted candidate leaves this cycle's candidate set. If a
-        # gate rejects it, the next selection recomputes the incumbent and the
-        # 10-point margin from the survivors instead of walking score order.
         remaining.remove(candidate)
         sig = candidate["signal"]
-        entry = float(sig.get("entry") or 0)
-        if entry <= 0:
+        try:
+            entry = float(sig.get("entry") or 0)
+        except (TypeError, ValueError, OverflowError):
+            entry = 0.0
+        if not math.isfinite(entry) or entry <= 0:
+            blocked += 1
             signal_log.log_event(
                 db=db, event="order_blocked", signal_id=str(sig.get("id") or ""),
                 asset=str(sig.get("asset") or ""),
                 direction=str(sig.get("direction") or ""),
                 confidence=sig.get("confidence"), entry=sig.get("entry"),
-                source="auto", reason="entry ไม่ถูกต้อง (0) — ไม่เปิดออเดอร์")
+                source="auto", reason="entry ไม่ถูกต้อง — ไม่เปิดออเดอร์")
             continue
         if str(sig.get("asset") or "").upper() in open_assets:
             skipped += 1
@@ -404,23 +462,56 @@ async def trade_once(db, broker, notifier) -> dict:
                 source="auto",
                 reason=f"{sig.get('asset')} มีไม้เปิดอยู่แล้ว — รอปิดไม้เดิมก่อน")
             continue
+        # Claim the pending row atomically after quote prefetch. A concurrent
+        # human reject/approve therefore cannot be followed by an auto order.
+        claimed = db.update_if(
+            "signals", sig.get("id"), {"approval": "approved"},
+            {"approval": "pending"})
+        if not claimed:
+            skipped += 1
+            log.info("AutoTrader skipped %s %s: status changed before execution",
+                     sig["direction"], sig["asset"])
+            signal_log.log_event(
+                db=db, event="order_blocked", signal_id=str(sig.get("id") or ""),
+                asset=str(sig.get("asset") or ""),
+                direction=str(sig.get("direction") or ""),
+                confidence=sig.get("confidence"), entry=sig.get("entry"),
+                source="auto", reason="สถานะสัญญาณเปลี่ยนก่อน execute — ยกเลิกการยิง")
+            continue
         _sig_asset = str(sig.get("asset") or "").upper()
-        report = await execution.execute_signal(
-            db, broker, notifier, s,
-            user_id=sig.get("user_id", execution.DEFAULT_USER),
-            asset=sig["asset"], direction=str(sig["direction"]).upper(),
-            entry=entry, stop_loss=sig.get("stop_loss"),
-            take_profit=sig.get("take_profit"),
-            confidence=signal_queue.raw_quality({"confidence": sig.get("confidence")}),
-            opportunity=signal_queue.raw_quality(sig),
-            signal_id=sig.get("id"), source="auto",
-            signal_row=sig,
-            rates=_pref_rates,
-            shared=shared,
-            live_price=(float(_pref_spots[_sig_asset])
-                        if _sig_asset in _pref_spots else None),
-            snapshot=_pref_snaps.get(_sig_asset),
-        )
+        try:
+            report = await execution.execute_signal(
+                db, broker, notifier, s,
+                user_id=sig.get("user_id", execution.DEFAULT_USER),
+                asset=sig["asset"], direction=str(sig["direction"]).upper(),
+                entry=entry, stop_loss=sig.get("stop_loss"),
+                take_profit=sig.get("take_profit"),
+                confidence=signal_queue.raw_quality(
+                    {"confidence": sig.get("confidence")}),
+                opportunity=signal_queue.raw_quality(sig),
+                signal_id=sig.get("id"), source="auto",
+                signal_row=sig,
+                rates=_pref_rates,
+                shared=shared,
+                live_price=(float(_pref_spots[_sig_asset])
+                            if _sig_asset in _pref_spots else None),
+                snapshot=_pref_snaps.get(_sig_asset),
+            )
+        except Exception as exc:
+            db.update_if(
+                "signals", sig.get("id"), {"approval": "pending"},
+                {"approval": "approved"})
+            blocked += 1
+            reason = f"execution error: {type(exc).__name__}: {exc}"[:300]
+            signal_log.log_event(
+                db=db, event="order_blocked", signal_id=str(sig.get("id") or ""),
+                asset=str(sig.get("asset") or ""),
+                direction=str(sig.get("direction") or ""),
+                confidence=sig.get("confidence"), entry=sig.get("entry"),
+                source="auto", reason=reason)
+            log.exception("AutoTrader execution failed for %s %s",
+                          sig["direction"], sig["asset"])
+            continue
         if report.allowed:
             # Account the fire intra-cycle: later signals in THIS cycle
             # must see it (the DB journal lands too, but the shared
@@ -437,12 +528,14 @@ async def trade_once(db, broker, notifier) -> dict:
                     "entry_price": entry,
                     "stop_loss": sig.get("stop_loss"),
                 })
-            db.update("signals", sig["id"], {"approval": "approved"})
             # Separate call — tolerates a DB without the 010 approved_at column.
             db.update("signals", sig["id"], {"approved_at": now_iso()})
             fired += 1
             open_assets.add(_sig_asset)
         else:
+            db.update_if(
+                "signals", sig.get("id"), {"approval": "pending"},
+                {"approval": "approved"})
             blocked += 1
             log.info("AutoTrader blocked %s %s: %s",
                      sig["direction"], sig["asset"], report.rejects[:1])
