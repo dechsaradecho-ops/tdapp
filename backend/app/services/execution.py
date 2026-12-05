@@ -3296,10 +3296,10 @@ async def monitor_snapshot(db, broker, s: AppSettings) -> "MonitorSnapshot":
                 and (getattr(_ldq, "source", "") or "") != "daily"):
             _seed[_leg] = float(_lpx)
             continue
-        # Logged last-close only tops up legs the fresh display batch lacked.
-        _lcp = _last_close_prices.get(_leg)
-        if _lcp and _lcp > 0:
-            _seed[_leg] = float(_lcp)
+        # Conv legs are NEVER seeded from the last-close log: those rows are
+        # intraday prints that may be mis-scaled (e.g. a JPYUSD row carrying
+        # the USDJPY price), which would inflate PnL ~100x. Conversion keeps
+        # the existing fail-closed behaviour (cached live rate, else None).
     pnl_rates = await fetch_pnl_rates(
         [str(r["asset"]) for r in open_rows if r.get("asset")], seed=_seed)
 

@@ -148,3 +148,51 @@ async def test_last_close_never_overrides_fresh_display_rate(monkeypatch) -> Non
     # Raw +¥1000 converted at the FRESH leg: 1000 / 160 = +$6.25.
     # At the logged leg it would be 1000 / 159.50 = +$6.27.
     assert pos.unrealized_pnl == pytest.approx(6.25, abs=0.005)
+
+
+@pytest.mark.asyncio
+async def test_closed_market_never_inflates_pnl_from_mis_scaled_conv_log(
+        monkeypatch) -> None:
+    """A conv-leg row carrying the raw (un-inverted) price must not be used.
+
+    Regression: prod CHFJPY showed +$279k because a JPYUSD log row carried
+    the USDJPY price (160.5) and got seeded as the JPYUSD rate.
+    """
+    now = "2026-11-28T12:00:00+00:00"
+    rows = {
+        "paper_trades": [{
+            "id": "o1", "ticket": "PAPER-CHFJPY", "asset": "CHFJPY",
+            "direction": "SELL", "volume": 0.01, "entry_price": 190.6785,
+            "stop_loss": 193.88228, "take_profit": 185.91034,
+            "status": "open", "source": "auto", "created_at": now,
+        }],
+        "quote_api_logs": [
+            {"asset": "CHFJPY", "status": "success", "price": 188.9395,
+             "created_at": "2026-11-28T16:55:00+00:00"},
+            {"asset": "JPYUSD", "status": "success", "price": 160.5,
+             "created_at": "2026-11-28T16:55:00+00:00"},
+        ],
+    }
+
+    async def no_display(assets, **_kw):
+        return {}, {}, {str(a).upper(): "market closed - no cached quote"
+                        for a in assets}
+
+    async def no_snapshots(assets, **_kw):
+        return {}
+
+    async def no_spot(*_a, **_kw):
+        raise AssertionError("no network price fetch while market closed")
+
+    monkeypatch.setattr(execution_mod.quotes, "fetch_display_prices", no_display)
+    monkeypatch.setattr(execution_mod.quotes, "fetch_all_snapshots", no_snapshots)
+    monkeypatch.setattr(execution_mod.quotes, "fetch_spot_prices", no_spot)
+    monkeypatch.setattr(execution_mod.quotes, "price_fetch_mode",
+                        lambda now=None: "closed")
+
+    db = FakeDatabase(rows=rows)
+    snap = await execution_mod.monitor_snapshot(db, _Broker(), AppSettings())
+
+    pos = snap.open_positions[0]
+    assert pos.current_price == pytest.approx(188.9395)
+    assert pos.unrealized_pnl is None
