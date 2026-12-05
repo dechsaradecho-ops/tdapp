@@ -58,8 +58,8 @@ def test_open_and_pnl_less_rows_never_reach_realized_fields():
     """Realized means realized: open rows and unmarked closes are ignored."""
     rows = [
         _row(opened_days_ago=1, closed_days_ago=None, pnl=None, status="open"),
-        _row(opened_days_ago=30, closed_days_ago=0.1, pnl=None, status="closed"),
-        _row(opened_days_ago=30, closed_days_ago=0.1, pnl=4.0),
+        _row(opened_days_ago=30, closed_days_ago=0.01, pnl=None, status="closed"),
+        _row(opened_days_ago=30, closed_days_ago=0.01, pnl=4.0),
     ]
     st = realized_stats(rows)
     assert st["trades_today"] == 1 and st["pnl_today"] == 4.0

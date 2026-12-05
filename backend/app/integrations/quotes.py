@@ -1645,6 +1645,61 @@ async def fetch_display_prices(
     return out, meta, failures
 
 
+# Last price before the market closed — quote_api_logs keeps every successful
+# print for 7 days, so it survives a process restart (the in-process caches
+# above do not). Display-only fallback: never feeds an order/quote decision.
+_LAST_CLOSE_CACHE_TTL = 300.0
+_last_close_cache: dict[str, tuple[float, float]] = {}
+
+
+def fetch_last_close_prices(db, assets: list[str],
+                            ttl: float = _LAST_CLOSE_CACHE_TTL) -> dict[str, float]:
+    """Newest logged successful price per asset (closed-market display mark).
+
+    Closed markets serve in-process caches only; after a restart those are
+    empty and a monitor mark would fall back to entry (flat PnL). The newest
+    success row in quote_api_logs is the last real print before the close.
+    Returns only finite positive prices, newest per asset. Never raises — a
+    broken DB just yields no fallback prices.
+    """
+    now = time.monotonic()
+    wanted = sorted({str(a or "").upper() for a in assets if a})
+    out: dict[str, float] = {}
+    missing: list[str] = []
+    for asset in wanted:
+        hit = _last_close_cache.get(asset)
+        if hit is not None and now - hit[0] < ttl:
+            out[asset] = hit[1]
+        else:
+            missing.append(asset)
+    if not missing:
+        return out
+    try:
+        rows = db.select(quote_log.TABLE, filters={"status": "success"},
+                         order="created_at", desc=True, limit=500) or []
+    except Exception as exc:
+        log.warning("last-close prices unavailable: %s", exc)
+        return out
+    newest: dict[str, tuple[str, float]] = {}
+    for row in rows:
+        asset = str(row.get("asset") or "").upper()
+        if asset not in missing:
+            continue
+        try:
+            price = float(row.get("price") or 0)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(price) or price <= 0:
+            continue
+        stamp = str(row.get("created_at") or "")
+        if asset not in newest or stamp > newest[asset][0]:
+            newest[asset] = (stamp, price)
+    for asset, (_, price) in newest.items():
+        out[asset] = price
+        _last_close_cache[asset] = (now, price)
+    return out
+
+
 async def _fetch_display_uncached(
         fx: list[str], gold: list[str],
 ) -> tuple[dict[str, float], dict[str, DisplayQuote], dict[str, str]]:

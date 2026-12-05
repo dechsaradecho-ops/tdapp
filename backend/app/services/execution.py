@@ -3028,6 +3028,10 @@ async def monitor_snapshot(db, broker, s: AppSettings) -> "MonitorSnapshot":
     # shows WHERE each price came from (spot / daily / broker / entry).
     spot_assets: set[str] = set()
     daily_assets: set[str] = set()
+    # Closed market + cold in-process caches: last printed price per asset,
+    # read from the persistent quote log (see quotes.fetch_last_close_prices).
+    last_close_assets: set[str] = set()
+    _last_close_prices: dict[str, float] = {}
     # Display freshness metadata (age/state per asset) — filled by ONE
     # fetch_display_prices batch inside the open-rows block below.
     from app.integrations.quotes import DisplayQuote as _DisplayQuote
@@ -3107,6 +3111,21 @@ async def monitor_snapshot(db, broker, s: AppSettings) -> "MonitorSnapshot":
                 log.warning("monitor: daily-close fallback failed: %s", exc)
                 feed_snaps = {}
 
+        # Closed market: the display/snapshot caches above are in-process and
+        # empty after a restart (Render free tier sleeps), so the old path
+        # fell through to entry and showed PnL 0.00. Mark at the last real
+        # print before the close instead — display-only, never used to trade.
+        if quotes_mod.price_fetch_mode() != "live":
+            _last_close_prices = quotes_mod.fetch_last_close_prices(
+                db, sorted(set(_trade_assets) | _conv_legs))
+            for _asset, _price in _last_close_prices.items():
+                # Fresh display marks always win — a logged print only tops
+                # up assets the feed could not price at all.
+                if (_asset in _trade_assets and _asset not in prices
+                        and _price > 0):
+                    marks["asset:" + _asset] = float(_price)
+                    last_close_assets.add(_asset)
+
         now_utc = datetime.now(timezone.utc)
         feed_status = QuoteFeedStatus(
             state="ok" if not failures else "error",
@@ -3131,6 +3150,8 @@ async def monitor_snapshot(db, broker, s: AppSettings) -> "MonitorSnapshot":
         if asset_u in spot_assets and asset in marks:
             return marks[asset], "spot"
         if asset_u in daily_assets and asset in marks:
+            return marks[asset], "daily"
+        if asset_u in last_close_assets and asset in marks:
             return marks[asset], "daily"
         if asset in marks:
             return marks[asset], "broker"
@@ -3264,7 +3285,8 @@ async def monitor_snapshot(db, broker, s: AppSettings) -> "MonitorSnapshot":
     # wrong-currency dollar figure.
     _seed = {a: float(marks["asset:" + a])
              for a in _trade_assets
-             if a in spot_assets and marks.get("asset:" + a)}
+             if (a in spot_assets or a in last_close_assets)
+             and marks.get("asset:" + a)}
     for _leg in _conv_legs:
         if _leg in _seed:
             continue
@@ -3273,6 +3295,11 @@ async def monitor_snapshot(db, broker, s: AppSettings) -> "MonitorSnapshot":
         if (_lpx and _ldq is not None
                 and (getattr(_ldq, "source", "") or "") != "daily"):
             _seed[_leg] = float(_lpx)
+            continue
+        # Logged last-close only tops up legs the fresh display batch lacked.
+        _lcp = _last_close_prices.get(_leg)
+        if _lcp and _lcp > 0:
+            _seed[_leg] = float(_lcp)
     pnl_rates = await fetch_pnl_rates(
         [str(r["asset"]) for r in open_rows if r.get("asset")], seed=_seed)
 
