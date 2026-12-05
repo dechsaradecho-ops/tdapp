@@ -1700,6 +1700,53 @@ def fetch_last_close_prices(db, assets: list[str],
     return out
 
 
+async def fetch_daily_reference_prices(assets: list[str]) -> dict[str, float]:
+    """Daily reference (Friday-close) prices from Frankfurter for closed markets.
+
+    Intraday spot is blocked while the market is closed, but Frankfurter
+    publishes one ECB close per business day and is free, so a daily reference
+    price for any supported FX cross is always available — including on
+    weekends. Used as a DISPLAY-ONLY fallback for conv legs (and trade assets
+    the intraday log missed) so unrealized PnL stays convertible instead of
+    collapsing to "no PnL" or, worse, being priced by a mis-scaled log row.
+
+    Returns only finite positive prices. Never raises. Network failures
+    simply leave the asset absent (caller fails closed).
+    """
+    out: dict[str, float] = {}
+    wanted = sorted({str(a or "").upper() for a in assets if a})
+    if not wanted:
+        return out
+    try:
+        async with httpx.AsyncClient(follow_redirects=True, timeout=10.0) as client:
+            async def _one(asset: str) -> tuple[str, float | None]:
+                if len(asset) != 6 or not asset.isalpha():
+                    return asset, None
+                base, quote = asset[:3], asset[3:]
+                try:
+                    resp = await client.get(
+                        f"{FRANKFURTER_URL}/latest",
+                        params={"from": base, "to": quote})
+                    resp.raise_for_status()
+                    rate = (resp.json().get("rates") or {}).get(quote)
+                    if rate is None:
+                        return asset, None
+                    pv = float(rate)
+                    if not math.isfinite(pv) or pv <= 0:
+                        return asset, None
+                    return asset, pv
+                except (httpx.HTTPError, ValueError, KeyError, TypeError):
+                    return asset, None
+
+            results = await asyncio.gather(*(_one(a) for a in wanted))
+            for asset, price in results:
+                if price is not None:
+                    out[asset] = price
+    except Exception as exc:
+        log.warning("daily reference prices unavailable: %s", exc)
+    return out
+
+
 async def _fetch_display_uncached(
         fx: list[str], gold: list[str],
 ) -> tuple[dict[str, float], dict[str, DisplayQuote], dict[str, str]]:

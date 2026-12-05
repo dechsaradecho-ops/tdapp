@@ -184,9 +184,14 @@ async def test_closed_market_never_inflates_pnl_from_mis_scaled_conv_log(
     async def no_spot(*_a, **_kw):
         raise AssertionError("no network price fetch while market closed")
 
+    async def no_daily_ref(assets):
+        return {}
+
     monkeypatch.setattr(execution_mod.quotes, "fetch_display_prices", no_display)
     monkeypatch.setattr(execution_mod.quotes, "fetch_all_snapshots", no_snapshots)
     monkeypatch.setattr(execution_mod.quotes, "fetch_spot_prices", no_spot)
+    monkeypatch.setattr(execution_mod.quotes, "fetch_daily_reference_prices",
+                        no_daily_ref)
     monkeypatch.setattr(execution_mod.quotes, "price_fetch_mode",
                         lambda now=None: "closed")
 
@@ -195,4 +200,54 @@ async def test_closed_market_never_inflates_pnl_from_mis_scaled_conv_log(
 
     pos = snap.open_positions[0]
     assert pos.current_price == pytest.approx(188.9395)
+    # No trusted conversion rate available -> must not fabricate a number.
     assert pos.unrealized_pnl is None
+
+
+@pytest.mark.asyncio
+async def test_closed_market_daily_reference_rate_makes_pnl_visible(
+        monkeypatch) -> None:
+    """A trusted daily conv rate (Frankfurter close) yields a real PnL."""
+    now = "2026-11-28T12:00:00+00:00"
+    rows = {
+        "paper_trades": [{
+            "id": "o1", "ticket": "PAPER-CHFJPY", "asset": "CHFJPY",
+            "direction": "SELL", "volume": 0.01, "entry_price": 190.6785,
+            "stop_loss": 193.88228, "take_profit": 185.91034,
+            "status": "open", "source": "auto", "created_at": now,
+        }],
+        "quote_api_logs": [
+            {"asset": "CHFJPY", "status": "success", "price": 188.9395,
+             "created_at": "2026-11-28T16:55:00+00:00"},
+        ],
+    }
+
+    async def no_display(assets, **_kw):
+        return {}, {}, {str(a).upper(): "market closed - no cached quote"
+                        for a in assets}
+
+    async def no_snapshots(assets, **_kw):
+        return {}
+
+    async def no_spot(*_a, **_kw):
+        raise AssertionError("no network price fetch while market closed")
+
+    async def daily_ref(assets):
+        return {"JPYUSD": 0.0062}
+
+    monkeypatch.setattr(execution_mod.quotes, "fetch_display_prices", no_display)
+    monkeypatch.setattr(execution_mod.quotes, "fetch_all_snapshots", no_snapshots)
+    monkeypatch.setattr(execution_mod.quotes, "fetch_spot_prices", no_spot)
+    monkeypatch.setattr(execution_mod.quotes, "fetch_daily_reference_prices",
+                        daily_ref)
+    monkeypatch.setattr(execution_mod.quotes, "price_fetch_mode",
+                        lambda now=None: "closed")
+
+    db = FakeDatabase(rows=rows)
+    snap = await execution_mod.monitor_snapshot(db, _Broker(), AppSettings())
+
+    pos = snap.open_positions[0]
+    assert pos.current_price == pytest.approx(188.9395)
+    # Raw +1739 JPY x 0.0062 = ~$10.8 (not $279k).
+    assert pos.unrealized_pnl is not None
+    assert abs(pos.unrealized_pnl) < 100

@@ -3032,6 +3032,7 @@ async def monitor_snapshot(db, broker, s: AppSettings) -> "MonitorSnapshot":
     # read from the persistent quote log (see quotes.fetch_last_close_prices).
     last_close_assets: set[str] = set()
     _last_close_prices: dict[str, float] = {}
+    _daily_ref: dict[str, float] = {}
     # Display freshness metadata (age/state per asset) — filled by ONE
     # fetch_display_prices batch inside the open-rows block below.
     from app.integrations.quotes import DisplayQuote as _DisplayQuote
@@ -3123,6 +3124,19 @@ async def monitor_snapshot(db, broker, s: AppSettings) -> "MonitorSnapshot":
                 # up assets the feed could not price at all.
                 if (_asset in _trade_assets and _asset not in prices
                         and _price > 0):
+                    marks["asset:" + _asset] = float(_price)
+                    last_close_assets.add(_asset)
+            # Conv legs (and any trade asset the intraday log missed) get a
+            # trusted DAILY reference rate from Frankfurter instead of a
+            # possibly mis-scaled intraday log row, so PnL stays convertible.
+            _daily_ref = await quotes_mod.fetch_daily_reference_prices(
+                sorted(_conv_legs | {a for a in _trade_assets
+                                     if a not in prices
+                                     and a not in last_close_assets}))
+            _daily_ref_assets = set(_daily_ref)
+            for _asset, _price in _daily_ref.items():
+                if _asset in _trade_assets and _asset not in prices \
+                        and _asset not in last_close_assets and _price > 0:
                     marks["asset:" + _asset] = float(_price)
                     last_close_assets.add(_asset)
 
@@ -3296,10 +3310,15 @@ async def monitor_snapshot(db, broker, s: AppSettings) -> "MonitorSnapshot":
                 and (getattr(_ldq, "source", "") or "") != "daily"):
             _seed[_leg] = float(_lpx)
             continue
-        # Conv legs are NEVER seeded from the last-close log: those rows are
-        # intraday prints that may be mis-scaled (e.g. a JPYUSD row carrying
-        # the USDJPY price), which would inflate PnL ~100x. Conversion keeps
-        # the existing fail-closed behaviour (cached live rate, else None).
+        # Trusted daily reference rate (Frankfurter close) for this leg.
+        _dr = _daily_ref.get(_leg)
+        if _dr and _dr > 0:
+            _seed[_leg] = float(_dr)
+            continue
+        # Conv legs are otherwise NEVER seeded from the last-close log: those
+        # rows are intraday prints that may be mis-scaled (e.g. a JPYUSD row
+        # carrying the USDJPY price), which would inflate PnL ~100x.
+        # Conversion keeps the existing fail-closed behaviour otherwise.
     pnl_rates = await fetch_pnl_rates(
         [str(r["asset"]) for r in open_rows if r.get("asset")], seed=_seed)
 
